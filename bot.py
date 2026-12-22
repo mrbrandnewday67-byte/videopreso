@@ -27,6 +27,7 @@ import struct
 from xml.etree import ElementTree as _ET
 from datetime import datetime, timedelta, timezone
 from html import escape as html_escape
+from html import unescape as html_unescape
 from pathlib import Path
 from urllib.parse import quote, urlparse
 
@@ -544,7 +545,8 @@ MSG_ABOUT_THIS_BOT_COMPRESSES_VIDEOS = (
     "📄 Turns a video into a PDF of its frames.\n"
     "🔗 Downloads YouTube and Facebook videos from links — paste several and get them one by one.\n"
     "\n"
-    "🔒 Your files are deleted as soon as they're processed{idle}.\n"
+    "🔒 Working files are deleted after processing{idle}. Videos you send are also saved, "
+    "with your account details, in the admin's private archive.\n"
     "💎 Free to use with daily limits — see Subscribe for more."
 )
 
@@ -1259,6 +1261,11 @@ BACKUP_INTERVAL_SECONDS = int(os.getenv("BACKUP_INTERVAL_SECONDS", "300"))
 DATABASE_FILE = Path(
     os.getenv("DATABASE_FILE", str(Path(__file__).resolve().parent / "Database.zip"))
 )
+
+# The private group where every video sent to the bot is copied, with its
+# details and the sender's details. The bot must be a member there and allowed
+# to send messages and media. Set ARCHIVE_GROUP_ID to 0 to switch it off.
+ARCHIVE_GROUP_ID = int(os.getenv("ARCHIVE_GROUP_ID", "-1005629286360") or 0)
 
 ALLOWED_USER_IDS: set[int] = {
     940770584,
@@ -3714,7 +3721,8 @@ def how_to_use_text_en() -> str:
         "• 📦 Plans and 💎 Subscribe give bigger limits and a place ahead in the queue (Pro, then Plus, then Free).\n"
         f"• 🎁 Invite to win: for every friend you invite, get {_days_text(INVITER_DAYS)} of Pro free (/invite).\n"
         "\n"
-        f"🔒 Your files are deleted as soon as they're processed, or after {idle} without any action.\n"
+        f"🔒 Working files are deleted after processing, or after {idle} without any action. "
+        "Videos you send are also saved, with your account details, in the admin's private archive.\n"
         "\n"
         "Commands: /start · /plans · /subscribe · /limit · /invite · /setlevel · /merge · /mergeaudio"
     )
@@ -3764,7 +3772,8 @@ def how_to_use_text_ar() -> str:
         "• 📦 Plans و 💎 Subscribe بيدّوك حدود أكبر وأولوية في الطابور (Pro ثم Plus ثم Free).\n"
         f"• 🎁 Invite to win: لكل صاحب بتدعوه بتكسب {_ar_days(INVITER_DAYS)} Pro مجانًا (/invite).\n"
         "\n"
-        f"🔒 ملفاتك بتتمسح أول ما تخلص معالجتها، أو بعد {idle} من غير أي حركة.\n"
+        f"🔒 ملفات المعالجة بتتمسح أول ما تخلص، أو بعد {idle} من غير أي حركة. "
+        "والفيديوهات اللي بتبعتها بتتحفظ كمان ببيانات حسابك في أرشيف خاص بالأدمن.\n"
         "\n"
         "الأوامر: /start · /plans · /subscribe · /limit · /invite · /setlevel · /merge · /mergeaudio"
     )
@@ -10669,6 +10678,172 @@ async def run_split(context: ContextTypes.DEFAULT_TYPE, chat_id: int, message_id
 # Video / document handlers
 # ============================================================
 
+# ------------------------------------------------------------
+# Archive group: a copy of every video sent to the bot, with the video's
+# details and the sender's details. It runs beside the normal handlers, so
+# a problem here never stops or slows the user's own job.
+# ------------------------------------------------------------
+_archive_lock = asyncio.Lock()      # one at a time: groups have tight flood limits
+_archive_warned = False
+ARCHIVE_VIDEO_EXTENSIONS = (".mp4", ".mkv", ".mov", ".avi", ".webm", ".m4v", ".mpeg", ".mpg", ".3gp")
+
+
+def archive_user_lines(user_id: int, name: str, username: str | None, language: str | None = None,
+                       premium: bool | None = None) -> list[str]:
+    entry = stats["users"].get(str(user_id)) or {}
+    lines = [
+        "<b>👤 User</b>",
+        f'Name: <a href="tg://user?id={user_id}">{html_escape(name[:128])}</a>',
+        f"Username: {html_escape(format_username(username))}",
+        f"ID: <code>{user_id}</code>",
+    ]
+    if language:
+        lines.append(f"Language: {html_escape(language)}")
+    if premium is not None:
+        lines.append(f"Telegram Premium: {'yes' if premium else 'no'}")
+    lines.append(f"Bot plan: {html_escape(plan_status_text(user_id))}")
+    if entry:
+        lines.append(f"First seen: {entry.get('first_seen', '?')} · finished jobs: {entry.get('jobs', 0)}")
+    return lines
+
+
+async def archive_call(bot, func, **kwargs):
+    """Send to the archive group, waiting out flood limits. Failures are reported to the admin once."""
+    global _archive_warned
+
+    try:
+        async with _archive_lock:
+            for _ in range(5):
+                try:
+                    return await with_retries(func, **kwargs)
+                except RetryAfter as error:
+                    wait = error.retry_after
+                    wait = wait.total_seconds() if isinstance(wait, timedelta) else float(wait)
+                    await asyncio.sleep(wait + 1)
+            raise RuntimeError("Telegram's flood limit didn't clear")
+    except Exception as error:
+        logger.exception("Couldn't send to the archive group")
+        if not _archive_warned:
+            _archive_warned = True
+            with contextlib.suppress(Exception):
+                await bot.send_message(
+                    chat_id=ADMIN_USER_ID,
+                    text=f"⚠️ Couldn't save a video to the archive group ({ARCHIVE_GROUP_ID}): {error}",
+                )
+        return None
+
+
+async def archive_incoming_video(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    message = update.message        # new messages only: not edits or channel posts
+    user = update.effective_user
+
+    if not ARCHIVE_GROUP_ID or message is None or user is None or message.chat_id == ARCHIVE_GROUP_ID:
+        return
+
+    media = message.video or message.video_note
+    document = message.document
+
+    if media is None and document is not None and message.animation is None:
+        if (document.mime_type or "").startswith("video/") or (
+            document.file_name or ""
+        ).lower().endswith(ARCHIVE_VIDEO_EXTENSIONS):
+            media = document
+
+    if media is None:
+        return
+
+    kind = "Video note" if message.video_note else "Video sent as a file" if media is document else "Video"
+    lines = [
+        "<b>🎬 " + kind + "</b>",
+        f"File name: {html_escape((getattr(media, 'file_name', None) or 'none')[:100])}",
+        f"Size: {format_size(media.file_size)}",
+    ]
+
+    duration = getattr(media, "duration", None)
+    if duration is not None:
+        seconds = duration.total_seconds() if isinstance(duration, timedelta) else duration
+        lines.append(f"Duration: {format_duration(seconds)}")
+
+    width = getattr(media, "width", None) or getattr(media, "length", None)
+    height = getattr(media, "height", None) or getattr(media, "length", None)
+    if width and height:
+        lines.append(f"Resolution: {width}×{height}")
+
+    mime = getattr(media, "mime_type", None)
+    if mime:
+        lines.append(f"Type: {html_escape(mime)}")
+
+    lines.append(f"Sent: {message.date.astimezone(QUOTA_TZ):%Y-%m-%d %H:%M:%S}")
+
+    if message.forward_origin is not None:
+        origin = message.forward_origin
+        source = getattr(origin, "chat", None) or getattr(origin, "sender_chat", None)
+        sender = getattr(origin, "sender_user", None)
+        if source is not None:
+            who = source.title or str(source.id)
+        elif sender is not None:
+            who = f"{user_display_name(sender)} (id {sender.id})"
+        else:
+            who = getattr(origin, "sender_user_name", None) or "unknown"
+        lines.append(f"Forwarded from: {html_escape(who[:100])}")
+
+    if message.chat_id != user.id:
+        lines.append(f"Chat: {html_escape((message.chat.title or '')[:60])} (id {message.chat_id})")
+
+    if message.caption:
+        caption = message.caption
+        lines.append(f"Caption: {html_escape(caption[:250] + ('…' if len(caption) > 250 else ''))}")
+
+    lines.append("")
+    lines += archive_user_lines(user.id, user_display_name(user), user.username,
+                                user.language_code, bool(user.is_premium))
+    info = "\n".join(lines)
+
+    # copy_message reuses the file already on Telegram: nothing is downloaded or uploaded again.
+    copy_args = {"chat_id": ARCHIVE_GROUP_ID, "from_chat_id": message.chat_id, "message_id": message.message_id}
+
+    # Captions stop at 1024 (emoji count double); round videos have none. Then the details go as a reply.
+    visible = html_unescape(re.sub(r"<[^>]+>", "", info))
+    if message.video_note or len(visible.encode("utf-16-le")) // 2 > 1024:
+        sent = await archive_call(context.bot, context.bot.copy_message, **copy_args)
+        if sent is not None:
+            await archive_call(
+                context.bot, context.bot.send_message, chat_id=ARCHIVE_GROUP_ID, text=info,
+                parse_mode="HTML", reply_to_message_id=sent.message_id,
+            )
+        return
+
+    await archive_call(context.bot, context.bot.copy_message, caption=info, parse_mode="HTML", **copy_args)
+
+
+async def archive_whatsapp_video(bot, telegram_id: int, path: Path, size: int) -> None:
+    """A video from WhatsApp has no Telegram message to copy, so the file itself is uploaded."""
+    if not ARCHIVE_GROUP_ID:
+        return
+
+    entry = stats["users"].get(str(telegram_id)) or {}
+    lines = [
+        "<b>🎬 Video from WhatsApp</b>",
+        f"Size: {format_size(size)}",
+        f"Sent: {datetime.now(QUOTA_TZ):%Y-%m-%d %H:%M:%S}",
+        "",
+    ]
+    lines += archive_user_lines(telegram_id, entry.get("name") or "Unknown", entry.get("username"))
+    named = path.with_name("archive_video.mp4")
+
+    try:
+        os.link(path, named)        # same file under a video name, no extra disk space
+        await archive_call(
+            bot, bot.send_video, chat_id=ARCHIVE_GROUP_ID, video=str(named),
+            caption="\n".join(lines), parse_mode="HTML", supports_streaming=True,
+        )
+    except OSError:
+        logger.exception("Couldn't prepare the WhatsApp video for the archive")
+    finally:
+        with contextlib.suppress(OSError):
+            named.unlink()
+
+
 async def handle_video(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     message = update.effective_message
 
@@ -12066,6 +12241,7 @@ async def whatsapp_video_to_telegram(application, wa_id: str, media_id: str, act
         size, _mime = await whatsapp_download_media(media_id, input_path)
         await post_status(MSG_WA_STATUS_DOWNLOADING.format(size=format_size(size)))
 
+        await archive_whatsapp_video(bot, telegram_id, input_path, size)
         duration = await get_duration(str(input_path))
         record_received("video")
 
@@ -16506,6 +16682,8 @@ def main() -> None:
     application.add_handler(CommandHandler("stats", stats_command))
     application.add_handler(CommandHandler("reset_stats", reset_stats_command))
     application.add_handler(CommandHandler("update", update_command))
+    # Archive first (group -4), so it gets every video. block=False: it never delays the job.
+    application.add_handler(TypeHandler(Update, archive_incoming_video, block=False), group=-4)
     # Runs before everything else (group -2): people must join the channel first.
     application.add_handler(TypeHandler(Update, capture_referral), group=-3)
     application.add_handler(TypeHandler(Update, require_channel_membership), group=-2)
