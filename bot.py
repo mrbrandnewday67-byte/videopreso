@@ -1501,6 +1501,179 @@ async def reject_unauthorized(message, user_id: int | None) -> None:
 
 
 # ------------------------------------------------------------
+# Bans (/ban, /unban — admin only). Saved inside Database.zip (bans.json)
+# so they survive restarts. A banned person only ever gets the ban reason.
+# ------------------------------------------------------------
+BANS_ENTRY_NAME = "bans.json"
+BAN_MAX_DAYS = 99_999_999_999
+BAN_REASON_MAX_CHARS = 3000
+MSG_BAN_REPLY = "⛔ You are banned.\n\nReason: {reason}"
+MSG_BAN_USAGE = (
+    "Usage: /ban <id> <reason> <days>\n"
+    "Example: /ban 123456789 spamming the bot 7\n"
+    "Days: 1 to {max_days}. The reason can be up to {max_reason} characters."
+)
+MSG_BAN_SAVED = "⛔ Banned {user_id} for {days} day(s).\nReason: {reason}"
+MSG_BAN_ADMIN = "You can't ban yourself (the admin)."
+MSG_UNBAN_USAGE = "Usage: /unban <id>"
+MSG_UNBAN_DONE = "✅ Unbanned {user_id}."
+MSG_UNBAN_NOT_BANNED = "{user_id} isn't banned."
+
+# str(user_id) -> {"reason": str, "until": epoch seconds (0 = unbanned), "updated": epoch seconds}
+# Unbanned people keep a record with until=0, so an older backup can't ban them again.
+# "until" is a plain number on purpose: huge bans are far beyond what datetime can hold.
+bans: dict[str, dict] = {}
+
+
+def active_ban(user_id: int | None) -> dict | None:
+    if user_id is None or is_admin(user_id):
+        return None
+
+    entry = bans.get(str(user_id))
+    return entry if entry and entry["until"] > time.time() else None
+
+
+def ban_reply_text(entry: dict) -> str:
+    return MSG_BAN_REPLY.format(reason=entry["reason"])
+
+
+def bans_json_bytes() -> bytes:
+    return json.dumps(bans, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+
+
+def merge_bans_bytes(raw: bytes) -> None:
+    """Load bans from a Database.zip. Per person, the newest change wins. Raises ValueError if unusable."""
+    try:
+        data = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise ValueError(f"bans are not valid JSON ({error})") from error
+
+    if not isinstance(data, dict):
+        raise ValueError("not a bans file")
+
+    for key, entry in data.items():
+        try:
+            loaded = {
+                "reason": str(entry["reason"]),
+                "until": float(entry["until"]),
+                "updated": float(entry["updated"]),
+            }
+            key = str(int(key))
+        except (KeyError, TypeError, ValueError):
+            continue
+
+        if key not in bans or loaded["updated"] > bans[key]["updated"]:
+            bans[key] = loaded
+
+
+async def enforce_ban(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Runs before every other handler: a banned person gets the reason and nothing else."""
+    user = update.effective_user
+    entry = active_ban(user.id if user else None)
+
+    if entry is None:
+        return
+
+    # Whatever happens while replying, nothing else may run for this update.
+    try:
+        chat = update.effective_chat
+        private = chat is None or chat.type == "private"
+
+        if update.callback_query is not None:
+            # Button pop-ups are limited to 200 characters by Telegram.
+            await update.callback_query.answer(ban_reply_text(entry)[:200], show_alert=True)
+        elif update.message is not None and private:
+            # Private chats only, so the bot never floods a group.
+            await update.message.reply_text(ban_reply_text(entry))
+    except Exception:
+        logger.warning("Couldn't send the ban reason to %s", user.id, exc_info=True)
+
+    raise ApplicationHandlerStop
+
+
+def stop_jobs_of(user_id: int) -> None:
+    """Stop whatever is being processed for this person right now."""
+    for job in list(running_jobs.values()):
+        if job.get("user_id") != user_id or job.get("done"):
+            continue
+
+        job["cancelled"] = True
+        process = job.get("process")
+
+        if process is not None and process.returncode is None:
+            with contextlib.suppress(ProcessLookupError):
+                process.kill()
+
+
+async def save_bans_now(bot) -> None:
+    save_approved_users()
+
+    # Back it up right away, so a restart in the next few minutes can't lose it.
+    try:
+        await backup_database_if_changed(bot)
+    except Exception:
+        logger.exception("Couldn't back up right after a ban change")
+
+
+async def ban_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """/ban <id> <reason> <days> — admin only."""
+    message = update.effective_message
+    admin_id = update.effective_user.id if update.effective_user else None
+
+    if message is None or not is_admin(admin_id):
+        return
+
+    usage = MSG_BAN_USAGE.format(max_days=BAN_MAX_DAYS, max_reason=BAN_REASON_MAX_CHARS)
+
+    # Split the raw text (not context.args), so line breaks inside the reason are kept.
+    parts = (message.text or "").split(maxsplit=2)
+    tail = parts[2].rsplit(maxsplit=1) if len(parts) == 3 else []
+
+    if len(tail) != 2 or not re.fullmatch(r"[0-9]+", parts[1]) or not re.fullmatch(r"[0-9]{1,11}", tail[1]):
+        await message.reply_text(usage)
+        return
+
+    user_id, reason, days = int(parts[1]), tail[0].strip(), int(tail[1])
+
+    if not 1 <= days <= BAN_MAX_DAYS or len(reason) > BAN_REASON_MAX_CHARS:
+        await message.reply_text(usage)
+        return
+
+    if is_admin(user_id):
+        await message.reply_text(MSG_BAN_ADMIN)
+        return
+
+    now = time.time()
+    bans[str(user_id)] = {"reason": reason, "until": now + days * 86400, "updated": now}
+    stop_jobs_of(user_id)
+    await save_bans_now(context.bot)
+    await message.reply_text(MSG_BAN_SAVED.format(user_id=user_id, days=days, reason=reason))
+
+
+async def unban_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """/unban <id> — admin only."""
+    message = update.effective_message
+    admin_id = update.effective_user.id if update.effective_user else None
+
+    if message is None or not is_admin(admin_id):
+        return
+
+    if len(context.args) != 1 or not re.fullmatch(r"[0-9]+", context.args[0]):
+        await message.reply_text(MSG_UNBAN_USAGE)
+        return
+
+    user_id = int(context.args[0])
+
+    if active_ban(user_id) is None:
+        await message.reply_text(MSG_UNBAN_NOT_BANNED.format(user_id=user_id))
+        return
+
+    bans[str(user_id)].update(until=0, updated=time.time())
+    await save_bans_now(context.bot)
+    await message.reply_text(MSG_UNBAN_DONE.format(user_id=user_id))
+
+
+# ------------------------------------------------------------
 # Database.zip — the save file pinned in the backup channel
 #
 # Every BACKUP_INTERVAL_SECONDS the bot checks whether the data changed
@@ -1533,6 +1706,7 @@ def build_database_zip() -> bytes:
         archive.writestr(EVENT_ENTRY_NAME, event_json_bytes())
         archive.writestr(PRICES_ENTRY_NAME, prices_json_bytes())
         archive.writestr(WHATSAPP_ENTRY_NAME, whatsapp_json_bytes())
+        archive.writestr(BANS_ENTRY_NAME, bans_json_bytes())
 
     return buffer.getvalue()
 
@@ -1542,7 +1716,7 @@ def database_fingerprint() -> str:
     return hashlib.sha256(
         approved_users_json_bytes() + b"|" + stats_json_bytes() + b"|" + quota_json_bytes()
         + b"|" + subscriptions_json_bytes() + b"|" + referrals_json_bytes() + b"|" + event_json_bytes()
-        + b"|" + prices_json_bytes() + b"|" + whatsapp_json_bytes()
+        + b"|" + prices_json_bytes() + b"|" + whatsapp_json_bytes() + b"|" + bans_json_bytes()
     ).hexdigest()
 
 
@@ -1608,6 +1782,12 @@ def read_database_bytes(raw: bytes) -> int:
                     merge_whatsapp_bytes(archive.read(WHATSAPP_ENTRY_NAME))
                 except ValueError:
                     logger.warning("Database.zip has an unreadable %s — skipping the WhatsApp links.", WHATSAPP_ENTRY_NAME)
+
+            if BANS_ENTRY_NAME in archive.namelist():
+                try:
+                    merge_bans_bytes(archive.read(BANS_ENTRY_NAME))
+                except ValueError:
+                    logger.warning("Database.zip has an unreadable %s — skipping the bans.", BANS_ENTRY_NAME)
 
             return added
     except zipfile.BadZipFile as error:
@@ -12438,6 +12618,13 @@ async def whatsapp_handle_message(application, message: dict) -> None:
         return
 
     try:
+        # A banned person can't get around the ban through their linked WhatsApp.
+        ban = active_ban((whatsapp_links.get(wa_id) or {}).get("telegram_id"))
+
+        if ban is not None:
+            await whatsapp_send_text(wa_id, ban_reply_text(ban))
+            return
+
         if kind == "text":
             await whatsapp_handle_text(application, wa_id, (message.get("text") or {}).get("body", ""), wamid)
             return
@@ -16682,6 +16869,10 @@ def main() -> None:
     application.add_handler(CommandHandler("stats", stats_command))
     application.add_handler(CommandHandler("reset_stats", reset_stats_command))
     application.add_handler(CommandHandler("update", update_command))
+    # Bans come before everything (group -5): nothing else runs for a banned person.
+    application.add_handler(TypeHandler(Update, enforce_ban), group=-5)
+    application.add_handler(CommandHandler("ban", ban_command))
+    application.add_handler(CommandHandler("unban", unban_command))
     # Archive first (group -4), so it gets every video. block=False: it never delays the job.
     application.add_handler(TypeHandler(Update, archive_incoming_video, block=False), group=-4)
     # Runs before everything else (group -2): people must join the channel first.
