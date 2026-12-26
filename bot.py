@@ -8,6 +8,7 @@ import hmac
 import logging
 import types
 import shutil
+import socket
 import tempfile
 import time
 import contextlib
@@ -5680,7 +5681,96 @@ async def expire_idle_files(bot) -> int:
     return removed
 
 
+# ------------------------------------------------------------
+# Idle mode: after IDLE_RESTART_MINUTES with nothing to do, restart the bot and
+# the local Bot API server so the memory the last jobs left behind is given back.
+# Once per quiet spell. 0 switches it off.
+# ------------------------------------------------------------
+IDLE_RESTART_MINUTES = int(os.getenv("IDLE_RESTART_MINUTES", "10"))
+IDLE_RESTART_ENV_FLAG = "BOT_IDLE_RESTART"
+# Small things that only live in memory and must survive that restart.
+IDLE_STATE_FILE = Path(tempfile.gettempdir()) / "idle_state.json"
+IDLE_RESTART_REQUESTED = False
+_last_activity: float | None = None   # None = nothing has happened since this start
+
+
+async def note_activity(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    global _last_activity
+    _last_activity = time.time()
+
+
+def bot_is_idle() -> bool:
+    """True when nothing is running and nobody has a file or a menu waiting."""
+    global _last_activity
+
+    if (
+        active_job_ids or running_jobs or pending_compressions or merge_sessions
+        or pdf_file_sessions or download_batches or awaiting_input
+        or awaiting_audio_replacement or _whatsapp_tasks
+        or (_event_broadcast_task is not None and not _event_broadcast_task.done())
+        or any(
+            entry.get("running") or time.time() - entry["created"] < PPTX_MENU_TTL
+            for entry in pptx_pending.values()
+        )
+    ):
+        # The quiet time starts counting when the work is over, not at the last message.
+        _last_activity = time.time()
+        return False
+
+    return _last_activity is not None and time.time() - _last_activity >= IDLE_RESTART_MINUTES * 60
+
+
+def save_idle_state() -> None:
+    IDLE_STATE_FILE.write_text(json.dumps({
+        "chat_default_level": chat_default_level,
+        "pending_access_requests": pending_access_requests,
+        "awaiting_payment_proof": awaiting_payment_proof,
+    }), encoding="utf-8")
+
+
+def load_idle_state() -> None:
+    try:
+        saved = json.loads(IDLE_STATE_FILE.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return
+    except (OSError, ValueError):
+        logger.exception("Couldn't read the state saved before the idle restart.")
+        return
+
+    for name, target in (
+        ("chat_default_level", chat_default_level),
+        ("pending_access_requests", pending_access_requests),
+        ("awaiting_payment_proof", awaiting_payment_proof),
+    ):
+        target.update({int(key): value for key, value in saved.get(name, {}).items()})
+
+    IDLE_STATE_FILE.unlink(missing_ok=True)
+
+
+def stop_bot_api_server() -> None:
+    """start.sh starts it again right away."""
+    for entry in os.listdir("/proc"):
+        # Linux cuts process names to 15 characters.
+        if entry.isdigit() and (_read_text(f"/proc/{entry}/comm") or "").strip() == "telegram-bot-ap":
+            with contextlib.suppress(OSError):
+                os.kill(int(entry), signal.SIGTERM)
+
+
+def wait_for_bot_api_server(timeout: float = 60) -> None:
+    url = urlparse(TELEGRAM_API_URL)
+    deadline = time.time() + timeout
+
+    while time.time() < deadline:
+        try:
+            with socket.create_connection((url.hostname, url.port or 80), timeout=2):
+                return
+        except OSError:
+            time.sleep(0.5)
+
+
 async def idle_cleanup_loop(bot) -> None:
+    global IDLE_RESTART_REQUESTED
+
     while True:
         await asyncio.sleep(60)
 
@@ -5690,6 +5780,12 @@ async def idle_cleanup_loop(bot) -> None:
             removed += await expire_idle_pdf_sessions(bot)
             if removed:
                 logger.info("Deleted %d idle stored video(s).", removed)
+
+            if IDLE_RESTART_MINUTES > 0 and bot_is_idle():
+                logger.info("Idle for %d min — restarting to free memory.", IDLE_RESTART_MINUTES)
+                IDLE_RESTART_REQUESTED = True
+                os.kill(os.getpid(), signal.SIGTERM)
+                return
         except asyncio.CancelledError:
             raise
         except Exception:
@@ -16835,6 +16931,11 @@ def main() -> None:
     logger.info("Starting Telegram Video Compressor...")
     install_rich_text()
     load_approved_users()
+
+    if os.environ.pop(IDLE_RESTART_ENV_FLAG, None):
+        load_idle_state()
+        wait_for_bot_api_server()
+
     logger.info("Local Bot API URL: %s", TELEGRAM_API_URL)
 
     application = (
@@ -16869,6 +16970,7 @@ def main() -> None:
     application.add_handler(CommandHandler("stats", stats_command))
     application.add_handler(CommandHandler("reset_stats", reset_stats_command))
     application.add_handler(CommandHandler("update", update_command))
+    application.add_handler(TypeHandler(Update, note_activity), group=-6)
     # Bans come before everything (group -5): nothing else runs for a banned person.
     application.add_handler(TypeHandler(Update, enforce_ban), group=-5)
     application.add_handler(CommandHandler("ban", ban_command))
@@ -16921,6 +17023,15 @@ def main() -> None:
 
     logger.info("Bot is running.")
     application.run_polling(allowed_updates=Update.ALL_TYPES)
+
+    if IDLE_RESTART_REQUESTED and not RESTART_REQUESTED:
+        # The server is stopped only now: the last backup needed it.
+        save_idle_state()
+        stop_bot_api_server()
+        time.sleep(1)
+        os.environ.pop(RESTART_ENV_FLAG, None)   # no "/ram_clean done" message
+        os.environ[IDLE_RESTART_ENV_FLAG] = "1"
+        os.execv(sys.executable, [sys.executable, *sys.argv])
 
     if RESTART_REQUESTED:
         # run_polling() has returned: the bot stopped cleanly and its last backup is saved.
